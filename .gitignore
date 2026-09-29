@@ -9,3 +9,5 @@ dependency-check-report.*
 semgrep-report.json
 trufflehog-report.json
 hadolint-report.txt
+zizmor-report.json
+odc-scan.log

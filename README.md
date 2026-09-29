@@ -1,6 +1,6 @@
 # Secure CI/CD with GitHub Actions
 
-This repository is a small CI example, not a deployable application. [`.github/workflows/security-scan.yml`](.github/workflows/security-scan.yml) runs four open-source scanners in parallel on every relevant push or pull request.
+This repository is a small CI example, not a deployable application. [`.github/workflows/security-scan.yml`](.github/workflows/security-scan.yml) runs five open-source scanners in parallel on every relevant push or pull request.
 
 `app/main.py`, `requirements.txt`, and `Dockerfile` are fixtures. They contain insecure Python, old packages, and a rough Dockerfile so the scanners have something to report. Do not deploy that image.
 
@@ -28,7 +28,7 @@ python -c "from app.main import parse_expression; print(parse_expression('1+1'))
 
 ## What a green job means
 
-The four jobs do not use the same pass/fail rule.
+The five jobs do not use the same pass/fail rule.
 
 | Job | Version | Green means | Report |
 | --- | --- | --- | --- |
@@ -36,16 +36,17 @@ The four jobs do not use the same pass/fail rule.
 | OWASP Dependency-Check | 13.0.0, Java 21 | The scan finished and wrote `dependency-check-report.html`. Known CVEs do not fail the job (`--failOnCVSS 11`). A missing NVD key, a failed NVD update, or a missing HTML report does. | `dependency-check-report` (HTML, JSON, log) |
 | Hadolint | 2.12.0 | No Dockerfile problems, and at least one `Dockerfile` or `Containerfile` was found. | `hadolint-report` (text) |
 | TruffleHog | 3.97.9 | No verified, unknown, or unverified secrets in the Git history. | `trufflehog-report` (JSON lines) |
+| zizmor | 1.30.1, offline | No security findings in `.github/workflows`. Exit codes 11–14 mean findings. | `zizmor-report` (JSON) |
 
 If a report file is missing, the upload step fails. A green check with no artifact is not a successful scan.
 
-On the current fixtures, expect Semgrep to stay green and list findings in the summary, Hadolint to fail, and TruffleHog to pass. Dependency-Check fails until `NVD_API_KEY` is set; after that it should pass and list CVEs in the summary, because the CVSS threshold is 11.
+On the current fixtures, expect Semgrep to stay green and list findings in the summary, Hadolint to fail, and TruffleHog to pass. Dependency-Check fails until `NVD_API_KEY` is set; after that it should pass and list CVEs in the summary, because the CVSS threshold is 11. zizmor fails when the workflow itself has security findings, such as unpinned actions.
 
 The NVD database is cached per UTC day, and only after a successful dependency scan.
 
 ## Make findings fail the build
 
-Hadolint and TruffleHog already fail their jobs when they have something to report. To do the same for the other two, edit the workflow:
+Hadolint, TruffleHog, and zizmor already fail their jobs when they have something to report. To do the same for the other two, edit the workflow:
 
 - Dependency-Check: change `--failOnCVSS 11` to `--failOnCVSS 7` (High and Critical).
 - Semgrep: replace `--no-error` with `--error`.

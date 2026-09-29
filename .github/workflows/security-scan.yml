@@ -247,3 +247,52 @@ jobs:
           name: trufflehog-report
           path: trufflehog-report.json
           if-no-files-found: error
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Install zizmor
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/zizmor.tar.gz" \
+            https://github.com/zizmorcore/zizmor/releases/download/v1.30.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          tar -xzf "$RUNNER_TEMP/zizmor.tar.gz" -C "$RUNNER_TEMP"
+          sudo mv "$RUNNER_TEMP/zizmor" /usr/local/bin/zizmor
+          sudo chmod +x /usr/local/bin/zizmor
+
+      - name: Run zizmor
+        run: |
+          set +e
+          zizmor --offline --format json --no-progress .github/workflows > zizmor-report.json
+          code=$?
+          set -e
+          python - <<'PY'
+          import json
+          import os
+          report = json.load(open("zizmor-report.json", encoding="utf-8"))
+          findings = report if isinstance(report, list) else report.get("findings") or []
+          lines = ["### zizmor", f"Findings: {len(findings)}", ""]
+          for item in findings[:20]:
+              ident = item.get("ident") or item.get("rule") or item.get("code") or "finding"
+              path = item.get("path") or item.get("file") or ""
+              lines.append(f"- `{ident}` {path}")
+          if len(findings) > 20:
+              lines.append(f"- ... and {len(findings) - 20} more")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines) + "\n")
+          PY
+          if [ "$code" -ne 0 ]; then
+            echo "::error::zizmor exited ${code}."
+            exit "$code"
+          fi
+
+      - name: Upload zizmor Report
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: zizmor-report
+          path: zizmor-report.json
+          if-no-files-found: error
