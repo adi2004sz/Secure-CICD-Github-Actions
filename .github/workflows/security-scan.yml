@@ -21,85 +21,153 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Cache NVD data
-        uses: actions/cache@v4
+      - name: NVD cache date
+        id: date
+        run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore NVD data
+        id: odc-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/odc-data
-          key: odc-nvd-${{ github.run_id }}
+          key: odc-nvd-13.0.0-${{ steps.date.outputs.day }}
           restore-keys: |
-            odc-nvd-
+            odc-nvd-13.0.0-
 
       - name: Run OWASP Dependency-Check
-        continue-on-error: true
         env:
           NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
         run: |
           set -euo pipefail
+          if [ -z "${NVD_API_KEY}" ]; then
+            echo "::error::NVD_API_KEY is required. Add it under Settings, Secrets and variables, Actions."
+            echo "### Dependency-Check" >> "$GITHUB_STEP_SUMMARY"
+            echo "Scan did not run: NVD_API_KEY is missing." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           version="13.0.0"
           curl -fsSL -o "$RUNNER_TEMP/dependency-check.zip" \
             "https://github.com/dependency-check/DependencyCheck/releases/download/v${version}/dependency-check-${version}-release.zip"
           unzip -q "$RUNNER_TEMP/dependency-check.zip" -d "$RUNNER_TEMP"
-          args=(
-            --project "Secure-CICD"
-            --scan .
-            --format HTML
-            --out .
-            --data "$RUNNER_TEMP/odc-data"
-            --failOnCVSS 11
-          )
-          if [ -n "${NVD_API_KEY}" ]; then
-            args+=(--nvdApiKey "$NVD_API_KEY")
+          set +e
+          set -o pipefail
+          "$RUNNER_TEMP/dependency-check/bin/dependency-check.sh" \
+            --project "Secure-CICD" \
+            --scan . \
+            --format HTML \
+            --format JSON \
+            --out . \
+            --data "$RUNNER_TEMP/odc-data" \
+            --failOnCVSS 11 \
+            --nvdApiKey "$NVD_API_KEY" 2>&1 | tee odc-scan.log
+          code=$?
+          set -e
+          {
+            echo "### Dependency-Check"
+            echo "Exit code: ${code}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f dependency-check-report.json ]; then
+            python3 - <<'PY'
+          import json
+          import os
+          report = json.load(open("dependency-check-report.json", encoding="utf-8"))
+          count = 0
+          for dependency in report.get("dependencies") or []:
+              count += len(dependency.get("vulnerabilities") or [])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"Vulnerabilities: {count}\n")
+          PY
+          else
+            echo "Vulnerabilities: report was not produced." >> "$GITHUB_STEP_SUMMARY"
           fi
-          "$RUNNER_TEMP/dependency-check/bin/dependency-check.sh" "${args[@]}"
+          if [ "$code" -ne 0 ]; then
+            exit "$code"
+          fi
+
+      - name: Require Dependency-Check HTML report
+        if: always()
+        run: |
+          if [ ! -f dependency-check-report.html ]; then
+            echo "::error::dependency-check-report.html was not produced"
+            exit 1
+          fi
 
       - name: Upload Dependency-Check Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: dependency-check-report
-          path: dependency-check-report.html
-          if-no-files-found: warn
+          path: |
+            dependency-check-report.html
+            dependency-check-report.json
+            odc-scan.log
+          if-no-files-found: error
+
+      - name: Save NVD data
+        if: success() && steps.odc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/odc-data
+          key: odc-nvd-13.0.0-${{ steps.date.outputs.day }}
 
   semgrep:
     name: Semgrep SAST
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
-          python-version: "3.x"
+          python-version: "3.12"
 
       - name: Install Semgrep
-        run: pip install semgrep
+        run: pip install "semgrep==1.178.0"
 
       - name: Run Semgrep SAST Scan
-        run: semgrep scan --config auto --metrics=off --no-error --json -o semgrep-report.json
+        run: |
+          set -euo pipefail
+          semgrep scan --config p/python --metrics=off --no-error --json -o semgrep-report.json
+          python - <<'PY'
+          import json
+          import os
+          report = json.load(open("semgrep-report.json", encoding="utf-8"))
+          results = report.get("results") or []
+          lines = ["### Semgrep", f"Findings: {len(results)}", ""]
+          for item in results[:20]:
+              path = item.get("path", "")
+              check = item.get("check_id", "")
+              line = (item.get("start") or {}).get("line", "")
+              lines.append(f"- `{check}` {path}:{line}")
+          if len(results) > 20:
+              lines.append(f"- ... and {len(results) - 20} more")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines) + "\n")
+          PY
 
       - name: Upload Semgrep Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: semgrep-report
           path: semgrep-report.json
-          if-no-files-found: warn
+          if-no-files-found: error
 
   hadolint:
     name: Hadolint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Hadolint
         run: |
@@ -108,25 +176,45 @@ jobs:
           chmod +x /usr/local/bin/hadolint
 
       - name: Run Hadolint on Dockerfiles
-        continue-on-error: true
         run: |
-          set -o pipefail
-          find . -name "Dockerfile*" -exec hadolint {} + | tee hadolint-report.txt
+          set -euo pipefail
+          mapfile -t files < <(find . \( -iname 'Dockerfile*' -o -iname 'Containerfile*' \) -type f | sort)
+          : > hadolint-report.txt
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No Dockerfile or Containerfile found." | tee hadolint-report.txt
+            echo "### Hadolint" >> "$GITHUB_STEP_SUMMARY"
+            echo "Findings: none. No Dockerfile was found." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          status=0
+          for file in "${files[@]}"; do
+            hadolint "$file" | tee -a hadolint-report.txt || status=$?
+          done
+          count=$(grep -c . hadolint-report.txt || true)
+          {
+            echo "### Hadolint"
+            echo "Findings: ${count}"
+            echo
+            echo '```'
+            cat hadolint-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Upload Hadolint Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: hadolint-report
           path: hadolint-report.txt
-          if-no-files-found: warn
+          if-no-files-found: error
 
   trufflehog:
     name: TruffleHog
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -139,12 +227,23 @@ jobs:
           sudo chmod +x /usr/local/bin/trufflehog
 
       - name: Run TruffleHog Secret Scan
-        run: trufflehog git file://. --json --results=verified,unknown > trufflehog-report.json
+        run: |
+          set -euo pipefail
+          trufflehog git file://. --json --results=verified,unknown,unverified > trufflehog-report.json
+          count=$(grep -c . trufflehog-report.json || true)
+          {
+            echo "### TruffleHog"
+            echo "Findings: ${count}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$count" -gt 0 ]; then
+            echo "::error::TruffleHog found ${count} secret result(s)."
+            exit 1
+          fi
 
       - name: Upload TruffleHog Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: trufflehog-report
           path: trufflehog-report.json
-          if-no-files-found: warn
+          if-no-files-found: error

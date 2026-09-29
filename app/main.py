@@ -1,4 +1,8 @@
-"""Small demo module with intentional insecure patterns for the Semgrep job."""
+"""Scanner fixture with intentional insecure patterns for the Semgrep job.
+
+These functions are not a supported application interface. Empty input and a
+failing shell command are not handled here on purpose.
+"""
 
 import subprocess
 
