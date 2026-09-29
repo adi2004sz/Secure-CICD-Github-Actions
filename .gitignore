@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+dependency-check*.zip
+dependency-check/
+dependency-check-report.*
+semgrep-report.json
+trufflehog-report.json
+hadolint-report.txt

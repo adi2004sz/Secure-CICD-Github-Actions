@@ -1,0 +1,150 @@
+name: Code Security Scan
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-check:
+    name: OWASP Dependency-Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache NVD data
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/odc-data
+          key: odc-nvd-${{ github.run_id }}
+          restore-keys: |
+            odc-nvd-
+
+      - name: Run OWASP Dependency-Check
+        continue-on-error: true
+        env:
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+        run: |
+          set -euo pipefail
+          version="13.0.0"
+          curl -fsSL -o "$RUNNER_TEMP/dependency-check.zip" \
+            "https://github.com/dependency-check/DependencyCheck/releases/download/v${version}/dependency-check-${version}-release.zip"
+          unzip -q "$RUNNER_TEMP/dependency-check.zip" -d "$RUNNER_TEMP"
+          args=(
+            --project "Secure-CICD"
+            --scan .
+            --format HTML
+            --out .
+            --data "$RUNNER_TEMP/odc-data"
+            --failOnCVSS 11
+          )
+          if [ -n "${NVD_API_KEY}" ]; then
+            args+=(--nvdApiKey "$NVD_API_KEY")
+          fi
+          "$RUNNER_TEMP/dependency-check/bin/dependency-check.sh" "${args[@]}"
+
+      - name: Upload Dependency-Check Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-check-report
+          path: dependency-check-report.html
+          if-no-files-found: warn
+
+  semgrep:
+    name: Semgrep SAST
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install Semgrep
+        run: pip install semgrep
+
+      - name: Run Semgrep SAST Scan
+        run: semgrep scan --config auto --metrics=off --no-error --json -o semgrep-report.json
+
+      - name: Upload Semgrep Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: semgrep-report.json
+          if-no-files-found: warn
+
+  hadolint:
+    name: Hadolint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Hadolint
+        run: |
+          wget -O /usr/local/bin/hadolint \
+            https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64
+          chmod +x /usr/local/bin/hadolint
+
+      - name: Run Hadolint on Dockerfiles
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          find . -name "Dockerfile*" -exec hadolint {} + | tee hadolint-report.txt
+
+      - name: Upload Hadolint Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hadolint-report
+          path: hadolint-report.txt
+          if-no-files-found: warn
+
+  trufflehog:
+    name: TruffleHog
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install TruffleHog
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/trufflehog.tar.gz" \
+            https://github.com/trufflesecurity/trufflehog/releases/download/v3.97.9/trufflehog_3.97.9_linux_amd64.tar.gz
+          tar -xzf "$RUNNER_TEMP/trufflehog.tar.gz" -C "$RUNNER_TEMP" trufflehog
+          sudo mv "$RUNNER_TEMP/trufflehog" /usr/local/bin/trufflehog
+          sudo chmod +x /usr/local/bin/trufflehog
+
+      - name: Run TruffleHog Secret Scan
+        run: trufflehog git file://. --json --results=verified,unknown > trufflehog-report.json
+
+      - name: Upload TruffleHog Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trufflehog-report
+          path: trufflehog-report.json
+          if-no-files-found: warn
