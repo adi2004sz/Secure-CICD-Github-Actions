@@ -1,48 +1,51 @@
-# Secure CI/CD cu GitHub Actions
+# Secure CI/CD with GitHub Actions
 
-Flux de lucru care scanează codul la fiecare push și pull request, cu unelte open-source. Scopul este să prindă din timp cod nesigur, dependențe cu CVE-uri cunoscute, Dockerfiles scrise prost și secrete ajunse din greșeală în Git.
+This repository is a small CI example, not a deployable application. [`.github/workflows/security-scan.yml`](.github/workflows/security-scan.yml) runs four open-source scanners in parallel on every relevant push or pull request.
 
-## Ce rulează
+`app/main.py`, `requirements.txt`, and `Dockerfile` are fixtures. They contain insecure Python, old packages, and a rough Dockerfile so the scanners have something to report. Do not deploy that image.
 
-| Unealtă | Rol | Raport |
-| --- | --- | --- |
-| [Semgrep](https://github.com/semgrep/semgrep) 1.178.0 | SAST: pattern-uri de cod nesigur | `semgrep-report` (JSON) |
-| [OWASP Dependency-Check](https://github.com/dependency-check/DependencyCheck) 13.0.0 | SCA: CVE-uri în dependențe | `dependency-check-report` (HTML, JSON, log) |
-| [Hadolint](https://github.com/hadolint/hadolint) 2.12.0 | Linter pentru Dockerfile | `hadolint-report` (text) |
-| [TruffleHog](https://github.com/trufflesecurity/trufflehog) 3.97.9 | Secrete în fișiere și în istoricul Git | `trufflehog-report` (JSON) |
+## How to run it
 
-Workflow-ul este în [`.github/workflows/security-scan.yml`](.github/workflows/security-scan.yml). Cele patru joburi pornesc în paralel, ca o scanare lentă (Dependency-Check descarcă date NVD) să nu țină pe loc celelalte.
+The scan runs on GitHub, not on your machine.
 
-## Când pornește
+1. Add the NVD API key once, or the dependency job stops before it scans:
+   - Request a free key at [nvd.nist.gov/developers/request-an-api-key](https://nvd.nist.gov/developers/request-an-api-key).
+   - In this repo open **Settings → Secrets and variables → Actions → New repository secret**.
+   - Name: `NVD_API_KEY`.
+2. Start a run in one of these ways:
+   - Push a commit to `main` or `develop`.
+   - Open or update a pull request into `main` or `develop`.
+   - On GitHub open **Actions → Code Security Scan → Run workflow**, then choose the branch.
+3. Open that run. Each job has a **Summary** with a finding count. Download the files from **Artifacts**.
 
-- push pe `main` sau `develop`
-- pull request către `main` sau `develop`
-- rulare manuală (`workflow_dispatch`) din tabul Actions
+A push to any other branch does not start this workflow. There is no local `npm start` or app server. You can still import the fixture locally:
 
-Rezultatele se descarcă din run-ul GitHub Actions, secțiunea **Artifacts**, iar numărul de probleme apare în summary-ul fiecărui job. Dacă fișierul de raport lipsește, upload-ul eșuează.
+```bash
+python -c "from app.main import parse_expression; print(parse_expression('1+1'))"
+```
 
-- Semgrep (`p/python`, Python 3.12) rămâne verde la finding-uri (`--no-error`). Un crash al uneltei înroșește jobul.
-- Dependency-Check rămâne verde la CVE-uri (`--failOnCVSS 11`), dar pică dacă nu poate scana sau dacă nu apare `dependency-check-report.html`.
-- Hadolint pică jobul când găsește probleme sau când nu există niciun Dockerfile / Containerfile.
-- TruffleHog caută rezultate verified, unknown și unverified și pică jobul dacă găsește ceva.
+`Dockerfile` is there for Hadolint. Building it installs the old packages in `requirements.txt`.
 
-`app/main.py`, `requirements.txt` și `Dockerfile` sunt exemple intenționat imperfecte, ca rapoartele să nu iasă goale. Nu conțin secrete. Un istoric fără secrete lasă `trufflehog-report.json` gol. Nu commita token-uri de test: push protection de la GitHub blochează pattern-urile cunoscute.
+## What a green job means
 
-## Cheie NVD
+The four jobs do not use the same pass/fail rule.
 
-Dependency-Check 9+ ia vulnerabilitățile din API-ul NVD. Fără cheie, jobul se oprește înainte de scanare și nu produce raport.
+| Job | Version | Green means | Report |
+| --- | --- | --- | --- |
+| Semgrep | 1.178.0, rules `p/python`, Python 3.12 | The tool finished. Findings do not fail the job (`--no-error`). A crash does. | `semgrep-report` (JSON) |
+| OWASP Dependency-Check | 13.0.0, Java 21 | The scan finished and wrote `dependency-check-report.html`. Known CVEs do not fail the job (`--failOnCVSS 11`). A missing NVD key, a failed NVD update, or a missing HTML report does. | `dependency-check-report` (HTML, JSON, log) |
+| Hadolint | 2.12.0 | No Dockerfile problems, and at least one `Dockerfile` or `Containerfile` was found. | `hadolint-report` (text) |
+| TruffleHog | 3.97.9 | No verified, unknown, or unverified secrets in the Git history. | `trufflehog-report` (JSON lines) |
 
-1. Cere o cheie gratuită: [nvd.nist.gov/developers/request-an-api-key](https://nvd.nist.gov/developers/request-an-api-key)
-2. În repo: **Settings → Secrets and variables → Actions → New repository secret**
-3. Nume: `NVD_API_KEY`
+If a report file is missing, the upload step fails. A green check with no artifact is not a successful scan.
 
-Workflow-ul trimite mereu `--nvdApiKey`. Datele NVD reușite sunt păstrate în cache pe ziua curentă. O scanare eșuată nu salvează cache-ul.
+On the current fixtures, expect Semgrep to stay green and list findings in the summary, Hadolint to fail, and TruffleHog to pass. Dependency-Check fails until `NVD_API_KEY` is set; after that it should pass and list CVEs in the summary, because the CVSS threshold is 11.
 
-## Cum transformi scanarea într-un gate
+The NVD database is cached per UTC day, and only after a successful dependency scan.
 
-Ca build-ul să pice la probleme, schimbă în workflow:
+## Make findings fail the build
 
-- Dependency-Check: `--failOnCVSS 7` (High și Critical)
-- Semgrep: înlocuiește `--no-error` cu `--error`
+Hadolint and TruffleHog already fail their jobs when they have something to report. To do the same for the other two, edit the workflow:
 
-Hadolint și TruffleHog opresc deja jobul când au ce raporta.
+- Dependency-Check: change `--failOnCVSS 11` to `--failOnCVSS 7` (High and Critical).
+- Semgrep: replace `--no-error` with `--error`.
