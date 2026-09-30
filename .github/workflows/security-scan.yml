@@ -10,6 +10,10 @@ on:
       - main
       - develop
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      NVD_API_KEY:
+        required: false
 
 permissions:
   contents: read

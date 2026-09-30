@@ -4,6 +4,33 @@ This repository is a small CI example, not a deployable application. [`.github/w
 
 `app/main.py`, `requirements.txt`, and `Dockerfile` are fixtures. They contain insecure Python, old packages, and a rough Dockerfile so the scanners have something to report. Do not deploy that image.
 
+## Use it from another repository
+
+Call tag `v1`, not `main`. The called workflow checks out the repository that started the run. Client code is not copied into this repository.
+
+This repository is private, so only other private repositories owned by `adi2004sz` can call it. In **Settings → Actions → General → Access**, allow access from repositories owned by the same user. A public repository cannot call this workflow.
+
+GitHub, in the client repository:
+
+```yaml
+jobs:
+  security:
+    uses: adi2004sz/Secure-CICD-Github-Actions/.github/workflows/security-scan.yml@v1
+    secrets:
+      NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+```
+
+GitLab, after this project exists there as a mirror or import:
+
+```yaml
+include:
+  - project: "adi2004sz/Secure-CICD-Github-Actions"
+    ref: v1
+    file: "/.gitlab-ci.yml"
+```
+
+Set `NVD_API_KEY` as a masked CI/CD variable in the client project. The same five jobs and the same pass/fail rules run on the client repository.
+
 ## How to run it
 
 The scan runs on GitHub, not on your machine.
