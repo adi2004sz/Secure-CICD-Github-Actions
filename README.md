@@ -32,21 +32,16 @@ The five jobs do not use the same pass/fail rule.
 
 | Job | Version | Green means | Report |
 | --- | --- | --- | --- |
-| Semgrep | 1.178.0, rules `p/python`, Python 3.12 | The tool finished. Findings do not fail the job (`--no-error`). A crash does. | `semgrep-report` (JSON) |
-| OWASP Dependency-Check | 13.0.0, Java 21 | The scan finished and wrote `dependency-check-report.html`. Known CVEs do not fail the job (`--failOnCVSS 11`). A missing NVD key, a failed NVD update, or a missing HTML report does. | `dependency-check-report` (HTML, JSON, log) |
+| Semgrep | 1.178.0, rules `p/python`, Python 3.12 | No findings (`--error`). | `semgrep-report` (JSON) |
+| OWASP Dependency-Check | 13.0.0, Java 21 | The scan finished, wrote HTML, and found nothing at CVSS 7 or higher. A missing NVD key or a missing report fails the job. | `dependency-check-report` (HTML, JSON, log) |
 | Hadolint | 2.12.0 | No Dockerfile problems, and at least one `Dockerfile` or `Containerfile` was found. | `hadolint-report` (text) |
 | TruffleHog | 3.97.9 | No verified, unknown, or unverified secrets in the Git history. | `trufflehog-report` (JSON lines) |
-| zizmor | 1.30.1, offline | No security findings in `.github/workflows`. Exit codes 11–14 mean findings. | `zizmor-report` (JSON) |
+| zizmor | 1.30.1, offline | No security findings in `.github/workflows`. | `zizmor-report` (JSON) |
+
+Downloaded scanner binaries are checked against a SHA-256 checksum before they run. GitHub Actions are pinned to a commit SHA, and `actions/checkout` does not leave git credentials on the runner. Semgrep is installed from PyPI at a pinned version; its dependency tree is not hash-locked.
 
 If a report file is missing, the upload step fails. A green check with no artifact is not a successful scan.
 
-On the current fixtures, expect Semgrep to stay green and list findings in the summary, Hadolint to fail, and TruffleHog to pass. Dependency-Check fails until `NVD_API_KEY` is set; after that it should pass and list CVEs in the summary, because the CVSS threshold is 11. zizmor fails when the workflow itself has security findings, such as unpinned actions.
+On the current fixtures, Semgrep and Hadolint fail because the sample code and Dockerfile are intentionally unsafe. TruffleHog passes. Dependency-Check fails until `NVD_API_KEY` is set, and after that it fails again while `requests` 2.19.1 and `PyYAML` 5.3.1 still have high CVEs. zizmor should pass.
 
-The NVD database is cached per UTC day, and only after a successful dependency scan.
-
-## Make findings fail the build
-
-Hadolint, TruffleHog, and zizmor already fail their jobs when they have something to report. To do the same for the other two, edit the workflow:
-
-- Dependency-Check: change `--failOnCVSS 11` to `--failOnCVSS 7` (High and Critical).
-- Semgrep: replace `--no-error` with `--error`.
+The NVD database is cached per UTC day, and only after a successful dependency scan. `main` cannot be deleted or force-pushed. A second reviewer is not required, because this is a single-owner repository. A collaborator who can push a branch can still change a pull-request workflow and read Actions secrets, so do not add untrusted collaborators.

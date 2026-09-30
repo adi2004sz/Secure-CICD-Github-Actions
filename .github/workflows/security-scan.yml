@@ -21,10 +21,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
           distribution: temurin
           java-version: "21"
@@ -35,7 +37,7 @@ jobs:
 
       - name: Restore NVD data
         id: odc-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ${{ runner.temp }}/odc-data
           key: odc-nvd-13.0.0-${{ steps.date.outputs.day }}
@@ -54,8 +56,10 @@ jobs:
             exit 1
           fi
           version="13.0.0"
+          expected="44d920d1ec03e948df862a253f0912782a31b9beee8a7c8895b9cb95760176ed"
           curl -fsSL -o "$RUNNER_TEMP/dependency-check.zip" \
             "https://github.com/dependency-check/DependencyCheck/releases/download/v${version}/dependency-check-${version}-release.zip"
+          echo "${expected}  $RUNNER_TEMP/dependency-check.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/dependency-check.zip" -d "$RUNNER_TEMP"
           set +e
           set -o pipefail
@@ -66,7 +70,7 @@ jobs:
             --format JSON \
             --out . \
             --data "$RUNNER_TEMP/odc-data" \
-            --failOnCVSS 11 \
+            --failOnCVSS 7 \
             --nvdApiKey "$NVD_API_KEY" 2>&1 | tee odc-scan.log
           code=$?
           set -e
@@ -102,7 +106,7 @@ jobs:
 
       - name: Upload Dependency-Check Report
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: dependency-check-report
           path: |
@@ -113,7 +117,7 @@ jobs:
 
       - name: Save NVD data
         if: success() && steps.odc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ${{ runner.temp }}/odc-data
           key: odc-nvd-13.0.0-${{ steps.date.outputs.day }}
@@ -123,10 +127,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
 
@@ -136,7 +142,7 @@ jobs:
       - name: Run Semgrep SAST Scan
         run: |
           set -euo pipefail
-          semgrep scan --config p/python --metrics=off --no-error --json -o semgrep-report.json
+          semgrep scan --config p/python --metrics=off --error --json -o semgrep-report.json
           python - <<'PY'
           import json
           import os
@@ -156,7 +162,7 @@ jobs:
 
       - name: Upload Semgrep Report
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: semgrep-report
           path: semgrep-report.json
@@ -167,12 +173,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Hadolint
         run: |
-          wget -O /usr/local/bin/hadolint \
+          set -euo pipefail
+          expected="56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010"
+          curl -fsSL -o /usr/local/bin/hadolint \
             https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64
+          echo "${expected}  /usr/local/bin/hadolint" | sha256sum -c -
           chmod +x /usr/local/bin/hadolint
 
       - name: Run Hadolint on Dockerfiles
@@ -203,7 +214,7 @@ jobs:
 
       - name: Upload Hadolint Report
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: hadolint-report
           path: hadolint-report.txt
@@ -214,14 +225,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Install TruffleHog
         run: |
+          set -euo pipefail
+          expected="40377e6572495412fb9ba0bc21c9401f73b72f1d2afd11b9931bc4a5ed622866"
           curl -fsSL -o "$RUNNER_TEMP/trufflehog.tar.gz" \
             https://github.com/trufflesecurity/trufflehog/releases/download/v3.97.9/trufflehog_3.97.9_linux_amd64.tar.gz
+          echo "${expected}  $RUNNER_TEMP/trufflehog.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/trufflehog.tar.gz" -C "$RUNNER_TEMP" trufflehog
           sudo mv "$RUNNER_TEMP/trufflehog" /usr/local/bin/trufflehog
           sudo chmod +x /usr/local/bin/trufflehog
@@ -242,7 +257,7 @@ jobs:
 
       - name: Upload TruffleHog Report
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: trufflehog-report
           path: trufflehog-report.json
@@ -253,12 +268,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install zizmor
         run: |
+          set -euo pipefail
+          expected="e65324f4430c2717591937edcec90ccbefaf14c174f8ec9415e03ca875b46e1a"
           curl -fsSL -o "$RUNNER_TEMP/zizmor.tar.gz" \
             https://github.com/zizmorcore/zizmor/releases/download/v1.30.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          echo "${expected}  $RUNNER_TEMP/zizmor.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/zizmor.tar.gz" -C "$RUNNER_TEMP"
           sudo mv "$RUNNER_TEMP/zizmor" /usr/local/bin/zizmor
           sudo chmod +x /usr/local/bin/zizmor
@@ -291,7 +311,7 @@ jobs:
 
       - name: Upload zizmor Report
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: zizmor-report
           path: zizmor-report.json
