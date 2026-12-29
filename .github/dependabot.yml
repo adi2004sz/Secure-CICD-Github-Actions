@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # requirements.txt is a vulnerable fixture on purpose, so only the Actions are updated.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
