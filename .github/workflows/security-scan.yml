@@ -1,16 +1,33 @@
 name: Code Security Scan
 
+# Reusable workflow. It scans the repository that calls it.
 on:
-  push:
-    branches:
-      - main
-      - develop
-  pull_request:
-    branches:
-      - main
-      - develop
-  workflow_dispatch:
   workflow_call:
+    inputs:
+      semgrep-config:
+        description: Semgrep rulesets, separated by spaces (for example "p/python p/c")
+        type: string
+        default: p/python
+      run-osv:
+        description: Scan dependency manifests with OSV-Scanner
+        type: boolean
+        default: true
+      run-hadolint:
+        description: Lint Dockerfiles. Set to false if the project has none
+        type: boolean
+        default: true
+      run-dependency-check:
+        description: Also run OWASP Dependency-Check (needs NVD_API_KEY)
+        type: boolean
+        default: false
+      generate-sbom:
+        description: Write a CycloneDX SBOM with Syft
+        type: boolean
+        default: true
+      fail-on-findings:
+        description: Fail when a scanner reports something. Scanner errors always fail
+        type: boolean
+        default: true
     secrets:
       NVD_API_KEY:
         required: false
@@ -18,9 +35,309 @@ on:
 permissions:
   contents: read
 
+env:
+  FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+
 jobs:
+  semgrep:
+    name: Semgrep SAST
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep
+        run: pip install "semgrep==1.178.0"
+
+      - name: Run Semgrep SAST Scan
+        env:
+          SEMGREP_CONFIG: ${{ inputs.semgrep-config }}
+        run: |
+          set -euo pipefail
+          read -ra rulesets <<< "$SEMGREP_CONFIG"
+          args=()
+          for ruleset in "${rulesets[@]}"; do args+=(--config "$ruleset"); done
+          # Without --error, a non-zero exit code means that the scan itself broke.
+          semgrep scan "${args[@]}" --metrics=off \
+            --json-output=semgrep-report.json --sarif-output=semgrep.sarif
+          count=$(jq '.results | length' semgrep-report.json)
+          {
+            echo "### Semgrep"
+            echo "Findings: ${count}"
+            echo
+            jq -r '.results[:20][] | "- `\(.check_id)` \(.path):\(.start.line)"' semgrep-report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$(jq '.paths.scanned | length' semgrep-report.json)" -eq 0 ]; then
+            echo "::error::No file matches '${SEMGREP_CONFIG}'. Set semgrep-config to rules for this project's language."
+            exit 1
+          fi
+          if [ "$count" -gt 0 ] && [ "$FAIL_ON_FINDINGS" = true ]; then
+            echo "::error::Semgrep found ${count} issue(s)."
+            exit 1
+          fi
+
+      - name: Upload Semgrep Report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: semgrep-report
+          path: |
+            semgrep-report.json
+            semgrep.sarif
+          if-no-files-found: error
+
+  osv:
+    name: OSV-Scanner
+    if: inputs.run-osv
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install OSV-Scanner
+        run: |
+          set -euo pipefail
+          expected="57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+          curl -fsSL -o "$RUNNER_TEMP/osv-scanner" \
+            https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64
+          echo "${expected}  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+
+      - name: Run OSV-Scanner
+        run: |
+          set -euo pipefail
+          scan() { "$RUNNER_TEMP/osv-scanner" scan source -r . --format "$1" --output-file "$2"; }
+          # 0 = clean, 1 = vulnerabilities, 128 = no packages, anything else = scan error.
+          code=0
+          scan json osv-report.json || code=$?
+          if [ "$code" -eq 128 ]; then
+            echo "::error::No dependency manifest found. Set run-osv: false if the project has none."
+          fi
+          if [ "$code" -gt 1 ]; then exit "$code"; fi
+          scan sarif osv.sarif || [ $? -eq 1 ]
+          count=$(jq '[.results[].packages[].groups[]?] | length' osv-report.json)
+          {
+            echo "### OSV-Scanner"
+            echo "Vulnerabilities: ${count}"
+            echo
+            jq -r '.results[].packages[] | select(.groups) | "- \(.package.name) \(.package.version): \(.groups | length)"' osv-report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$code" -eq 1 ] && [ "$FAIL_ON_FINDINGS" = true ]; then
+            echo "::error::OSV-Scanner found ${count} vulnerabilities."
+            exit 1
+          fi
+
+      - name: Upload OSV-Scanner Report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: osv-report
+          path: |
+            osv-report.json
+            osv.sarif
+          if-no-files-found: error
+
+  hadolint:
+    name: Hadolint
+    if: inputs.run-hadolint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Hadolint
+        run: |
+          set -euo pipefail
+          expected="56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010"
+          curl -fsSL -o "$RUNNER_TEMP/hadolint" \
+            https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64
+          echo "${expected}  $RUNNER_TEMP/hadolint" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/hadolint"
+
+      - name: Run Hadolint on Dockerfiles
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find . \( -iname 'Dockerfile*' -o -iname 'Containerfile*' \) -type f | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No Dockerfile or Containerfile found." | tee hadolint-report.txt
+            echo "::error::No Dockerfile found. Set run-hadolint: false if the project has none."
+            exit 1
+          fi
+          code=0
+          "$RUNNER_TEMP/hadolint" --no-color "${files[@]}" > hadolint-report.txt || code=$?
+          "$RUNNER_TEMP/hadolint" --no-fail --format sarif "${files[@]}" > hadolint.sarif
+          count=$(grep -c . hadolint-report.txt || true)
+          {
+            echo "### Hadolint"
+            echo "Findings: ${count}"
+            echo
+            echo '```'
+            cat hadolint-report.txt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$code" -ne 0 ] && [ "$count" -eq 0 ]; then exit "$code"; fi
+          if [ "$count" -gt 0 ] && [ "$FAIL_ON_FINDINGS" = true ]; then exit 1; fi
+
+      - name: Upload Hadolint Report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: hadolint-report
+          path: |
+            hadolint-report.txt
+            hadolint.sarif
+          if-no-files-found: error
+
+  trufflehog:
+    name: TruffleHog
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install TruffleHog
+        run: |
+          set -euo pipefail
+          expected="40377e6572495412fb9ba0bc21c9401f73b72f1d2afd11b9931bc4a5ed622866"
+          curl -fsSL -o "$RUNNER_TEMP/trufflehog.tar.gz" \
+            https://github.com/trufflesecurity/trufflehog/releases/download/v3.97.9/trufflehog_3.97.9_linux_amd64.tar.gz
+          echo "${expected}  $RUNNER_TEMP/trufflehog.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trufflehog.tar.gz" -C "$RUNNER_TEMP" trufflehog
+
+      - name: Run TruffleHog Secret Scan
+        run: |
+          set -euo pipefail
+          # The raw output holds the secret and the author's email. Only the fields listed here are saved.
+          "$RUNNER_TEMP/trufflehog" git file://. --json --no-update --results=verified,unknown,unverified \
+            | jq -c '{detector: .DetectorName, verified: .Verified} + (.SourceMetadata.Data.Git | {commit, file, line, timestamp})' \
+            > trufflehog-report.json
+          count=$(grep -c . trufflehog-report.json || true)
+          {
+            echo "### TruffleHog"
+            echo "Findings: ${count}"
+            echo
+            jq -r '"- \(.detector) \(.file):\(.line) (\(.commit[:7]))"' trufflehog-report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$count" -gt 0 ] && [ "$FAIL_ON_FINDINGS" = true ]; then
+            echo "::error::TruffleHog found ${count} secret result(s)."
+            exit 1
+          fi
+
+      - name: Upload TruffleHog Report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: trufflehog-report
+          path: trufflehog-report.json
+          if-no-files-found: error
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor
+        run: |
+          set -euo pipefail
+          expected="e65324f4430c2717591937edcec90ccbefaf14c174f8ec9415e03ca875b46e1a"
+          curl -fsSL -o "$RUNNER_TEMP/zizmor.tar.gz" \
+            https://github.com/zizmorcore/zizmor/releases/download/v1.30.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          echo "${expected}  $RUNNER_TEMP/zizmor.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/zizmor.tar.gz" -C "$RUNNER_TEMP"
+
+      - name: Run zizmor
+        run: |
+          set -euo pipefail
+          # With --no-exit-codes, a non-zero exit code means that the audit itself broke.
+          scan() { "$RUNNER_TEMP/zizmor" --offline --no-progress --no-exit-codes --format "$1" .github/workflows; }
+          scan json > zizmor-report.json
+          scan sarif > zizmor.sarif
+          count=$(jq length zizmor-report.json)
+          {
+            echo "### zizmor"
+            echo "Findings: ${count}"
+            echo
+            jq -r '.[:20][] | "- `\(.ident)` \(.desc)"' zizmor-report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$count" -gt 0 ] && [ "$FAIL_ON_FINDINGS" = true ]; then
+            echo "::error::zizmor found ${count} issue(s)."
+            exit 1
+          fi
+
+      - name: Upload zizmor Report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zizmor-report
+          path: |
+            zizmor-report.json
+            zizmor.sarif
+          if-no-files-found: error
+
+  sbom:
+    name: SBOM
+    if: inputs.generate-sbom
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Syft
+        run: |
+          set -euo pipefail
+          expected="8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8"
+          curl -fsSL -o "$RUNNER_TEMP/syft.tar.gz" \
+            https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz
+          echo "${expected}  $RUNNER_TEMP/syft.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/syft.tar.gz" -C "$RUNNER_TEMP" syft
+
+      - name: Generate SBOM
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/syft" scan dir:. -o cyclonedx-json=sbom.cdx.json
+          {
+            echo "### SBOM"
+            echo "Components: $(jq '.components // [] | length' sbom.cdx.json)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sbom
+          path: sbom.cdx.json
+          if-no-files-found: error
+
   dependency-check:
     name: OWASP Dependency-Check
+    if: inputs.run-dependency-check
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -48,65 +365,46 @@ jobs:
           restore-keys: |
             odc-nvd-13.0.0-
 
+      - name: Install Dependency-Check
+        run: |
+          set -euo pipefail
+          expected="44d920d1ec03e948df862a253f0912782a31b9beee8a7c8895b9cb95760176ed"
+          curl -fsSL -o "$RUNNER_TEMP/dependency-check.zip" \
+            https://github.com/dependency-check/DependencyCheck/releases/download/v13.0.0/dependency-check-13.0.0-release.zip
+          echo "${expected}  $RUNNER_TEMP/dependency-check.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/dependency-check.zip" -d "$RUNNER_TEMP"
+
       - name: Run OWASP Dependency-Check
+        id: odc
         env:
           NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${NVD_API_KEY}" ]; then
-            echo "::error::NVD_API_KEY is required. Add it under Settings, Secrets and variables, Actions."
-            echo "### Dependency-Check" >> "$GITHUB_STEP_SUMMARY"
-            echo "Scan did not run: NVD_API_KEY is missing." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::run-dependency-check needs the NVD_API_KEY secret."
             exit 1
           fi
-          version="13.0.0"
-          expected="44d920d1ec03e948df862a253f0912782a31b9beee8a7c8895b9cb95760176ed"
-          curl -fsSL -o "$RUNNER_TEMP/dependency-check.zip" \
-            "https://github.com/dependency-check/DependencyCheck/releases/download/v${version}/dependency-check-${version}-release.zip"
-          echo "${expected}  $RUNNER_TEMP/dependency-check.zip" | sha256sum -c -
-          unzip -q "$RUNNER_TEMP/dependency-check.zip" -d "$RUNNER_TEMP"
-          set +e
-          set -o pipefail
+          # requirements.txt is only read with --enableExperimental.
+          code=0
           "$RUNNER_TEMP/dependency-check/bin/dependency-check.sh" \
-            --project "Secure-CICD" \
+            --project "$GITHUB_REPOSITORY" \
             --scan . \
+            --enableExperimental \
             --format HTML \
             --format JSON \
             --out . \
             --data "$RUNNER_TEMP/odc-data" \
             --failOnCVSS 7 \
-            --nvdApiKey "$NVD_API_KEY" 2>&1 | tee odc-scan.log
-          code=$?
-          set -e
+            --nvdApiKey "$NVD_API_KEY" 2>&1 | tee odc-scan.log || code=$?
+          test -f dependency-check-report.html
+          echo "scanned=true" >> "$GITHUB_OUTPUT"
           {
             echo "### Dependency-Check"
-            echo "Exit code: ${code}"
+            echo "Vulnerabilities: $(jq '[.dependencies[].vulnerabilities[]?] | length' dependency-check-report.json)"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ -f dependency-check-report.json ]; then
-            python3 - <<'PY'
-          import json
-          import os
-          report = json.load(open("dependency-check-report.json", encoding="utf-8"))
-          count = 0
-          for dependency in report.get("dependencies") or []:
-              count += len(dependency.get("vulnerabilities") or [])
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write(f"Vulnerabilities: {count}\n")
-          PY
-          else
-            echo "Vulnerabilities: report was not produced." >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ "$code" -ne 0 ]; then
-            exit "$code"
-          fi
-
-      - name: Require Dependency-Check HTML report
-        if: always()
-        run: |
-          if [ ! -f dependency-check-report.html ]; then
-            echo "::error::dependency-check-report.html was not produced"
-            exit 1
-          fi
+          # 15 = a vulnerability at or above --failOnCVSS.
+          if [ "$code" -eq 15 ] && [ "$FAIL_ON_FINDINGS" != true ]; then exit 0; fi
+          exit "$code"
 
       - name: Upload Dependency-Check Report
         if: always()
@@ -120,203 +418,8 @@ jobs:
           if-no-files-found: error
 
       - name: Save NVD data
-        if: success() && steps.odc-cache.outputs.cache-hit != 'true'
+        if: always() && steps.odc.outputs.scanned == 'true' && steps.odc-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ${{ runner.temp }}/odc-data
           key: odc-nvd-13.0.0-${{ steps.date.outputs.day }}
-
-  semgrep:
-    name: Semgrep SAST
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-
-      - name: Install Semgrep
-        run: pip install "semgrep==1.178.0"
-
-      - name: Run Semgrep SAST Scan
-        run: |
-          set -euo pipefail
-          semgrep scan --config p/python --metrics=off --error --json -o semgrep-report.json
-          python - <<'PY'
-          import json
-          import os
-          report = json.load(open("semgrep-report.json", encoding="utf-8"))
-          results = report.get("results") or []
-          lines = ["### Semgrep", f"Findings: {len(results)}", ""]
-          for item in results[:20]:
-              path = item.get("path", "")
-              check = item.get("check_id", "")
-              line = (item.get("start") or {}).get("line", "")
-              lines.append(f"- `{check}` {path}:{line}")
-          if len(results) > 20:
-              lines.append(f"- ... and {len(results) - 20} more")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write("\n".join(lines) + "\n")
-          PY
-
-      - name: Upload Semgrep Report
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: semgrep-report
-          path: semgrep-report.json
-          if-no-files-found: error
-
-  hadolint:
-    name: Hadolint
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Hadolint
-        run: |
-          set -euo pipefail
-          expected="56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010"
-          curl -fsSL -o /usr/local/bin/hadolint \
-            https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64
-          echo "${expected}  /usr/local/bin/hadolint" | sha256sum -c -
-          chmod +x /usr/local/bin/hadolint
-
-      - name: Run Hadolint on Dockerfiles
-        run: |
-          set -euo pipefail
-          mapfile -t files < <(find . \( -iname 'Dockerfile*' -o -iname 'Containerfile*' \) -type f | sort)
-          : > hadolint-report.txt
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No Dockerfile or Containerfile found." | tee hadolint-report.txt
-            echo "### Hadolint" >> "$GITHUB_STEP_SUMMARY"
-            echo "Findings: none. No Dockerfile was found." >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          status=0
-          for file in "${files[@]}"; do
-            hadolint "$file" | tee -a hadolint-report.txt || status=$?
-          done
-          count=$(grep -c . hadolint-report.txt || true)
-          {
-            echo "### Hadolint"
-            echo "Findings: ${count}"
-            echo
-            echo '```'
-            cat hadolint-report.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"
-
-      - name: Upload Hadolint Report
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: hadolint-report
-          path: hadolint-report.txt
-          if-no-files-found: error
-
-  trufflehog:
-    name: TruffleHog
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Install TruffleHog
-        run: |
-          set -euo pipefail
-          expected="40377e6572495412fb9ba0bc21c9401f73b72f1d2afd11b9931bc4a5ed622866"
-          curl -fsSL -o "$RUNNER_TEMP/trufflehog.tar.gz" \
-            https://github.com/trufflesecurity/trufflehog/releases/download/v3.97.9/trufflehog_3.97.9_linux_amd64.tar.gz
-          echo "${expected}  $RUNNER_TEMP/trufflehog.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/trufflehog.tar.gz" -C "$RUNNER_TEMP" trufflehog
-          sudo mv "$RUNNER_TEMP/trufflehog" /usr/local/bin/trufflehog
-          sudo chmod +x /usr/local/bin/trufflehog
-
-      - name: Run TruffleHog Secret Scan
-        run: |
-          set -euo pipefail
-          trufflehog git file://. --json --results=verified,unknown,unverified > trufflehog-report.json
-          count=$(grep -c . trufflehog-report.json || true)
-          {
-            echo "### TruffleHog"
-            echo "Findings: ${count}"
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$count" -gt 0 ]; then
-            echo "::error::TruffleHog found ${count} secret result(s)."
-            exit 1
-          fi
-
-      - name: Upload TruffleHog Report
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: trufflehog-report
-          path: trufflehog-report.json
-          if-no-files-found: error
-
-  zizmor:
-    name: zizmor
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install zizmor
-        run: |
-          set -euo pipefail
-          expected="e65324f4430c2717591937edcec90ccbefaf14c174f8ec9415e03ca875b46e1a"
-          curl -fsSL -o "$RUNNER_TEMP/zizmor.tar.gz" \
-            https://github.com/zizmorcore/zizmor/releases/download/v1.30.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
-          echo "${expected}  $RUNNER_TEMP/zizmor.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/zizmor.tar.gz" -C "$RUNNER_TEMP"
-          sudo mv "$RUNNER_TEMP/zizmor" /usr/local/bin/zizmor
-          sudo chmod +x /usr/local/bin/zizmor
-
-      - name: Run zizmor
-        run: |
-          set +e
-          zizmor --offline --format json --no-progress .github/workflows > zizmor-report.json
-          code=$?
-          set -e
-          python - <<'PY'
-          import json
-          import os
-          report = json.load(open("zizmor-report.json", encoding="utf-8"))
-          findings = report if isinstance(report, list) else report.get("findings") or []
-          lines = ["### zizmor", f"Findings: {len(findings)}", ""]
-          for item in findings[:20]:
-              ident = item.get("ident") or item.get("rule") or item.get("code") or "finding"
-              path = item.get("path") or item.get("file") or ""
-              lines.append(f"- `{ident}` {path}")
-          if len(findings) > 20:
-              lines.append(f"- ... and {len(findings) - 20} more")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write("\n".join(lines) + "\n")
-          PY
-          if [ "$code" -ne 0 ]; then
-            echo "::error::zizmor exited ${code}."
-            exit "$code"
-          fi
-
-      - name: Upload zizmor Report
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: zizmor-report
-          path: zizmor-report.json
-          if-no-files-found: error
