@@ -22,7 +22,7 @@ jobs:
     name: Scan
     uses: $/.github/workflows/security-scan.yml
     with:
-      semgrep-config: p/python p/c
+      semgrep-config: p/python p/c p/security-audit
       fail-on-findings: false
 
   verify:

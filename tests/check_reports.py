@@ -35,6 +35,8 @@ checks = {
         not (reports / "trufflehog-report/trufflehog-report.json").read_text(encoding="utf-8").strip(),
 }
 
+for path, line in sorted(semgrep):
+    print(f"semgrep: {path}:{line}")
 for name, ok in checks.items():
     print("PASS" if ok else "FAIL", name)
 sys.exit(not all(checks.values()))
