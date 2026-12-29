@@ -1,146 +1,200 @@
-# Same five scanners as .github/workflows/security-scan.yml.
+# Same scanners as .github/workflows/security-scan.yml.
 # Include this file from the client project. The jobs scan that project.
+# The client project can override these variables.
+variables:
+  SEMGREP_CONFIG: "p/python"
+  RUN_OSV: "true"
+  RUN_HADOLINT: "true"
+  RUN_DEPENDENCY_CHECK: "false" # needs NVD_API_KEY
 
 stages:
   - scan
 
-.scan_rules:
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+.scan:
+  stage: scan
   image: ubuntu:24.04
+  variables:
+    EXTRA_PACKAGES: ""
   before_script:
     - apt-get update
-    - apt-get install -y --no-install-recommends ca-certificates curl unzip python3 python3-pip openjdk-21-jre-headless git
-    - rm -rf /var/lib/apt/lists/*
-
-dependency-check:
-  extends: .scan_rules
-  stage: scan
-  cache:
-    key: odc-nvd-13.0.0
-    paths:
-      - odc-data/
-    when: on_success
-  script:
-    - |
-      set -euo pipefail
-      if [ -z "${NVD_API_KEY:-}" ]; then
-        echo "NVD_API_KEY is required. Add it as a CI/CD variable."
-        exit 1
-      fi
-      version="13.0.0"
-      expected="44d920d1ec03e948df862a253f0912782a31b9beee8a7c8895b9cb95760176ed"
-      curl -fsSL -o dependency-check.zip \
-        "https://github.com/dependency-check/DependencyCheck/releases/download/v${version}/dependency-check-${version}-release.zip"
-      echo "${expected}  dependency-check.zip" | sha256sum -c -
-      unzip -q dependency-check.zip
-      set +e
-      set -o pipefail
-      ./dependency-check/bin/dependency-check.sh \
-        --project "Secure-CICD" \
-        --scan . \
-        --format HTML \
-        --format JSON \
-        --out . \
-        --data "$CI_PROJECT_DIR/odc-data" \
-        --failOnCVSS 7 \
-        --nvdApiKey "$NVD_API_KEY" 2>&1 | tee odc-scan.log
-      code=$?
-      set -e
-      test -f dependency-check-report.html
-      exit "$code"
-  artifacts:
-    when: always
-    paths:
-      - dependency-check-report.html
-      - dependency-check-report.json
-      - odc-scan.log
+    - apt-get install -y --no-install-recommends ca-certificates curl git jq $EXTRA_PACKAGES
+  rules:
+    - &on_merge_request
+      if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - &on_default_branch
+      if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 semgrep:
-  extends: .scan_rules
-  stage: scan
+  extends: .scan
+  variables:
+    EXTRA_PACKAGES: python3-pip
   script:
     - |
       set -euo pipefail
       python3 -m pip install --break-system-packages "semgrep==1.178.0"
-      semgrep scan --config p/python --metrics=off --error --json -o semgrep-report.json
+      read -ra rulesets <<< "$SEMGREP_CONFIG"
+      args=()
+      for ruleset in "${rulesets[@]}"; do args+=(--config "$ruleset"); done
+      semgrep scan "${args[@]}" --metrics=off --json-output=semgrep-report.json
+      if [ "$(jq '.paths.scanned | length' semgrep-report.json)" -eq 0 ]; then
+        echo "No file matches '${SEMGREP_CONFIG}'. Set SEMGREP_CONFIG to rules for this project's language."
+        exit 1
+      fi
+      jq -r '.results[] | "\(.check_id) \(.path):\(.start.line)"' semgrep-report.json
+      [ "$(jq '.results | length' semgrep-report.json)" -eq 0 ]
   artifacts:
     when: always
     paths:
       - semgrep-report.json
 
+osv:
+  extends: .scan
+  rules:
+    - if: $RUN_OSV != "true"
+      when: never
+    - *on_merge_request
+    - *on_default_branch
+  script:
+    - |
+      set -euo pipefail
+      expected="57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+      curl -fsSL -o /tmp/osv-scanner \
+        https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64
+      echo "${expected}  /tmp/osv-scanner" | sha256sum -c -
+      chmod +x /tmp/osv-scanner
+      # 0 = clean, 1 = vulnerabilities, 128 = no dependency manifest (set RUN_OSV to "false").
+      /tmp/osv-scanner scan source -r . --format json --output-file osv-report.json
+  artifacts:
+    when: always
+    paths:
+      - osv-report.json
+
 hadolint:
-  extends: .scan_rules
-  stage: scan
+  extends: .scan
+  rules:
+    - if: $RUN_HADOLINT != "true"
+      when: never
+    - *on_merge_request
+    - *on_default_branch
   script:
     - |
       set -euo pipefail
       expected="56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010"
-      curl -fsSL -o /usr/local/bin/hadolint \
+      curl -fsSL -o /tmp/hadolint \
         https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64
-      echo "${expected}  /usr/local/bin/hadolint" | sha256sum -c -
-      chmod +x /usr/local/bin/hadolint
+      echo "${expected}  /tmp/hadolint" | sha256sum -c -
+      chmod +x /tmp/hadolint
       mapfile -t files < <(find . \( -iname 'Dockerfile*' -o -iname 'Containerfile*' \) -type f | sort)
-      : > hadolint-report.txt
       if [ "${#files[@]}" -eq 0 ]; then
-        echo "No Dockerfile or Containerfile found." | tee hadolint-report.txt
+        echo "No Dockerfile found. Set RUN_HADOLINT to \"false\" if the project has none." | tee hadolint-report.txt
         exit 1
       fi
-      status=0
-      for file in "${files[@]}"; do
-        hadolint "$file" | tee -a hadolint-report.txt || status=$?
-      done
-      exit "$status"
+      /tmp/hadolint --no-color "${files[@]}" | tee hadolint-report.txt
   artifacts:
     when: always
     paths:
       - hadolint-report.txt
 
 trufflehog:
-  extends: .scan_rules
-  stage: scan
+  extends: .scan
   variables:
     GIT_DEPTH: "0"
   script:
     - |
       set -euo pipefail
       expected="40377e6572495412fb9ba0bc21c9401f73b72f1d2afd11b9931bc4a5ed622866"
-      curl -fsSL -o trufflehog.tar.gz \
+      curl -fsSL -o /tmp/trufflehog.tar.gz \
         https://github.com/trufflesecurity/trufflehog/releases/download/v3.97.9/trufflehog_3.97.9_linux_amd64.tar.gz
-      echo "${expected}  trufflehog.tar.gz" | sha256sum -c -
-      tar -xzf trufflehog.tar.gz
-      ./trufflehog git file://. --json --results=verified,unknown,unverified > trufflehog-report.json
-      count=$(grep -c . trufflehog-report.json || true)
-      if [ "$count" -gt 0 ]; then
-        echo "TruffleHog found ${count} secret result(s)."
-        exit 1
-      fi
+      echo "${expected}  /tmp/trufflehog.tar.gz" | sha256sum -c -
+      tar -xzf /tmp/trufflehog.tar.gz -C /tmp trufflehog
+      # The raw output holds the secret and the author's email. Only the fields listed here are saved.
+      /tmp/trufflehog git file://. --json --no-update --results=verified,unknown,unverified \
+        | jq -c '{detector: .DetectorName, verified: .Verified} + (.SourceMetadata.Data.Git | {commit, file, line, timestamp})' \
+        > trufflehog-report.json
+      cat trufflehog-report.json
+      [ ! -s trufflehog-report.json ]
   artifacts:
     when: always
     paths:
       - trufflehog-report.json
 
 zizmor:
-  extends: .scan_rules
-  stage: scan
+  extends: .scan
   script:
     - |
       set -euo pipefail
-      expected="e65324f4430c2717591937edcec90ccbefaf14c174f8ec9415e03ca875b46e1a"
-      curl -fsSL -o zizmor.tar.gz \
-        https://github.com/zizmorcore/zizmor/releases/download/v1.30.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
-      echo "${expected}  zizmor.tar.gz" | sha256sum -c -
-      tar -xzf zizmor.tar.gz
-      set +e
-      ./zizmor --offline --format json --no-progress .github/workflows > zizmor-report.json
-      code=$?
-      set -e
-      if [ "$code" -ne 0 ]; then
-        echo "zizmor exited ${code}."
-        exit "$code"
+      if [ ! -d .github/workflows ]; then
+        echo "No GitHub workflows to audit."
+        echo "[]" > zizmor-report.json
+        exit 0
       fi
+      expected="e65324f4430c2717591937edcec90ccbefaf14c174f8ec9415e03ca875b46e1a"
+      curl -fsSL -o /tmp/zizmor.tar.gz \
+        https://github.com/zizmorcore/zizmor/releases/download/v1.30.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+      echo "${expected}  /tmp/zizmor.tar.gz" | sha256sum -c -
+      tar -xzf /tmp/zizmor.tar.gz -C /tmp
+      /tmp/zizmor --offline --format json --no-progress .github/workflows > zizmor-report.json
   artifacts:
     when: always
     paths:
       - zizmor-report.json
+
+sbom:
+  extends: .scan
+  script:
+    - |
+      set -euo pipefail
+      expected="8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8"
+      curl -fsSL -o /tmp/syft.tar.gz \
+        https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz
+      echo "${expected}  /tmp/syft.tar.gz" | sha256sum -c -
+      tar -xzf /tmp/syft.tar.gz -C /tmp syft
+      SYFT_CHECK_FOR_APP_UPDATE=false /tmp/syft scan dir:. -o cyclonedx-json=sbom.cdx.json
+  artifacts:
+    paths:
+      - sbom.cdx.json
+
+dependency-check:
+  extends: .scan
+  variables:
+    EXTRA_PACKAGES: unzip openjdk-21-jre-headless
+  rules:
+    - if: $RUN_DEPENDENCY_CHECK != "true"
+      when: never
+    - *on_merge_request
+    - *on_default_branch
+  cache:
+    key: odc-nvd-13.0.0
+    when: always
+    paths:
+      - odc-data/
+  script:
+    - |
+      set -euo pipefail
+      if [ -z "${NVD_API_KEY:-}" ]; then
+        echo "NVD_API_KEY is required. Add it as a masked CI/CD variable."
+        exit 1
+      fi
+      expected="44d920d1ec03e948df862a253f0912782a31b9beee8a7c8895b9cb95760176ed"
+      curl -fsSL -o /tmp/dependency-check.zip \
+        https://github.com/dependency-check/DependencyCheck/releases/download/v13.0.0/dependency-check-13.0.0-release.zip
+      echo "${expected}  /tmp/dependency-check.zip" | sha256sum -c -
+      # Outside the project, so that Dependency-Check does not scan its own JAR files.
+      unzip -q /tmp/dependency-check.zip -d /tmp
+      /tmp/dependency-check/bin/dependency-check.sh \
+        --project "$CI_PROJECT_PATH" \
+        --scan . \
+        --exclude "**/odc-data/**" \
+        --enableExperimental \
+        --format HTML \
+        --format JSON \
+        --out . \
+        --data "$CI_PROJECT_DIR/odc-data" \
+        --failOnCVSS 7 \
+        --nvdApiKey "$NVD_API_KEY" 2>&1 | tee odc-scan.log
+  artifacts:
+    when: always
+    paths:
+      - dependency-check-report.html
+      - dependency-check-report.json
+      - odc-scan.log

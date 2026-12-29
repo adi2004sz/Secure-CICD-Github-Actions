@@ -3,11 +3,10 @@ __pycache__/
 .venv/
 venv/
 
-dependency-check*.zip
-dependency-check/
-dependency-check-report.*
-semgrep-report.json
-trufflehog-report.json
-hadolint-report.txt
-zizmor-report.json
+# Scan reports
+*-report.*
+*.sarif
+sbom.cdx.json
 odc-scan.log
+odc-data/
+reports/
